@@ -1134,7 +1134,17 @@ class Orchestrator:
                 get_logger().info(f"Resuming dispatcher (policy v{self.policy.version})")
             gate.set()
 
-    async def on_policy_update(self, _step: int) -> None:
+    async def on_policy_update(self, step: int) -> None:
+        if auxiliary := os.environ.get("PRL_AUX_ROLLOUT_URL"):
+            import httpx
+
+            async with httpx.AsyncClient(trust_env=False) as http:
+                response = await http.post(
+                    f"{auxiliary}/version/{step}",
+                    headers={"x-prl-aux-token": os.environ["PRL_AUX_ROLLOUT_TOKEN"]},
+                    timeout=5,
+                )
+                response.raise_for_status()
         """Refresh policy-dependent state after inference applies new weights."""
         self.update_dispatch_gate()
         self.version_advanced.set()

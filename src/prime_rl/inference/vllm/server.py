@@ -1,9 +1,12 @@
 import asyncio
 import gc
+import os
+import secrets
 from argparse import Namespace
+from pathlib import Path
 
 import uvloop
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.datastructures import State
 from vllm.engine.protocol import EngineClient
@@ -52,6 +55,43 @@ async def pause(request: Request):
 async def resume(request: Request):
     await engine_client(request).resume_generation()
     return {"status": "resumed"}
+
+
+@router.post("/aux_engine/{action}")
+async def auxiliary_engine(action: str, request: Request):
+    token = os.environ.get("PRL_AUX_ENGINE_TOKEN")
+    if not token:
+        raise HTTPException(404)
+    if not secrets.compare_digest(request.headers.get("x-prl-aux-token", ""), token):
+        raise HTTPException(403)
+    state = request.app.state
+    client = engine_client(request)
+    async with state.aux_lock:
+        if action == "sleep":
+            if state.aux_phase != "sleeping":
+                await client.sleep(level=2, mode="abort")
+                state.aux_phase = "sleeping"
+        elif action == "weights" and state.aux_phase == "sleeping":
+            version = int((await request.json())["version"])
+            checkpoint = Path(os.environ["PRL_AUX_ROLLOUT_DIR"]) / f"step_{version}"
+            if not checkpoint.is_dir():
+                raise HTTPException(409, "Auxiliary weights are not published")
+            state.aux_phase = "waking"
+            await client.wake_up(tags=["weights"])
+            await client.collective_rpc("update_weights_from_path", args=(str(checkpoint),))
+            await client.update_weight_version(str(version))
+            state.aux_phase = "weights"
+        elif action == "kv" and state.aux_phase == "weights":
+            if not await client.wake_up(tags=["kv_cache"]):
+                raise RuntimeError("Auxiliary vLLM did not wake fully")
+            state.aux_phase = "awake"
+        elif action == "remap":
+            if state.aux_phase != "awake":
+                await client.wake_up()
+                state.aux_phase = "awake"
+        else:
+            raise HTTPException(409, f"Cannot perform {action} in phase {state.aux_phase}")
+        return {"phase": state.aux_phase}
 
 
 @router.post("/update_weights")
@@ -152,6 +192,8 @@ async def custom_init_app_state(
     await init_app_state(engine_client, state, args, supported_tasks)
 
     state.liveness_timeout_seconds = args.liveness_timeout_seconds
+    state.aux_lock = asyncio.Lock()
+    state.aux_phase = "awake"
 
     # Swap in our ServingTokens subclass for /inference/v1/generate so the
     # X-data-parallel-rank header and routed_experts response field — both

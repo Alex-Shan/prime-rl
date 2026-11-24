@@ -4,7 +4,9 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import urlparse
 
@@ -174,6 +176,82 @@ def write_subconfigs(config: RLConfig, output_dir: Path) -> None:
         write_env_worker_pool_config(output_dir, split, source, config.orchestrator.log)
 
 
+def start_auxiliary(config: RLConfig, gpu: int, config_dir: Path, log_dir: Path, stack: ExitStack, processes):
+    import secrets
+
+    import httpx
+
+    from prime_rl.inference.aux_rollout import (
+        AUTH_HEADER,
+        AUX_DIR,
+        AUX_RESIDENCY,
+        AUX_TOKEN,
+        AUX_URL,
+        AuxiliaryRuntimeConfig,
+    )
+
+    aux = config.deployment.aux_rollout
+    infer = config.inference
+    assert aux is not None and infer is not None
+    snapshots = Path(stack.enter_context(TemporaryDirectory(prefix="prl-aux-", dir="/dev/shm")))
+    engine_port = get_free_port()
+    control_port = get_free_port()
+    while control_port == engine_port:
+        control_port = get_free_port()
+    engine_config = config_dir / "aux-inference.json"
+    engine = dump_resolved_config(infer)
+    engine["router"] = None
+    engine["server"].update(host="127.0.0.1", port=engine_port)
+    engine["weight_broadcast"] = {"type": "filesystem"}
+    engine["vllm"].update(
+        enable_sleep_mode=True,
+        gpu_memory_utilization=aux.gpu_memory_utilization,
+        max_num_seqs=aux.max_inflight,
+    )
+    engine_config.write_text(json.dumps(engine, indent=2))
+    primary = str(config.orchestrator.model.client.base_url).rstrip("/").removesuffix("/v1")
+    runtime = AuxiliaryRuntimeConfig(
+        port=control_port,
+        engine_port=engine_port,
+        gpu=gpu,
+        engine_config=engine_config.resolve(),
+        snapshot_dir=snapshots,
+        primary_url=primary,
+        max_inflight=aux.max_inflight,
+        fraction=aux.fraction,
+        trainer_residency=aux.trainer_residency,
+        metrics_path=(log_dir / "aux-rollout.jsonl").resolve(),
+        request_timeout=infer.router.request_timeout_secs if infer.router is not None else 4200,
+    )
+    runtime_path = config_dir / "aux-rollout.json"
+    runtime_path.write_text(runtime.model_dump_json(indent=2))
+    env = {
+        AUX_URL: f"http://127.0.0.1:{control_port}",
+        AUX_TOKEN: secrets.token_urlsafe(32),
+        AUX_DIR: str(snapshots),
+        AUX_RESIDENCY: aux.trainer_residency,
+    }
+    processes.start(
+        "auxiliary rollout",
+        [sys.executable, "-m", "prime_rl.inference.aux_rollout", str(runtime_path)],
+        env={**os.environ, **DEFAULT_COMMON_ENV_VARS, **config.env_vars, **env},
+        log_path=log_dir / "aux-rollout.log",
+    )
+    wait_for_port("127.0.0.1", control_port, processes, "auxiliary rollout", 640)
+    with httpx.Client(base_url=env[AUX_URL], headers={AUTH_HEADER: env[AUX_TOKEN]}, trust_env=False) as http:
+        response = http.get("/status")
+        response.raise_for_status()
+        if not response.json()["enabled"]:
+            return {}, None
+
+    def close_auxiliary():
+        with httpx.Client(base_url=env[AUX_URL], headers={AUTH_HEADER: env[AUX_TOKEN]}, trust_env=False) as http:
+            response = http.post("/shutdown", timeout=45)
+            response.raise_for_status()
+
+    return env, close_auxiliary
+
+
 def rl_local(config: RLConfig):
     assert config.deployment.type == "single_node"
 
@@ -231,7 +309,7 @@ def rl_local(config: RLConfig):
                 f"Update the base_url to use port {expected_port} to match the inference server."
             )
 
-    with ProcessGroup() as processes:
+    with ExitStack() as stack, ProcessGroup() as processes:
         if config.weight_broadcast is not None and config.weight_broadcast.type == "modelexpress":
             logger.info(f"Starting ModelExpress server on port {config.weight_broadcast.port}")
             start_modelexpress(processes, config.weight_broadcast.port, log_dir)
@@ -258,6 +336,12 @@ def rl_local(config: RLConfig):
                 "make sure one is running at orchestrator.model.client.base_url "
                 f"({config.orchestrator.model.client.base_url}), otherwise the orchestrator "
                 "will hang waiting for it."
+            )
+
+        aux_env, close_auxiliary = {}, None
+        if config.deployment.aux_rollout is not None:
+            aux_env, close_auxiliary = start_auxiliary(
+                config, trainer_gpu_ids[0], config_dir, log_dir, stack, processes
             )
 
         frozen_endpoints: list[str] = []
@@ -301,6 +385,7 @@ def rl_local(config: RLConfig):
                 **wandb_shared_env,
                 **attempt_env,
                 "WANDB_SHARED_LABEL": "orchestrator",
+                **aux_env,
             },
             log_path=log_dir / "orchestrator.log",
         )
@@ -327,6 +412,7 @@ def rl_local(config: RLConfig):
                 **wandb_shared_env,
                 **attempt_env,
                 "WANDB_SHARED_LABEL": "trainer",
+                **aux_env,
                 "CUDA_VISIBLE_DEVICES": ",".join(map(str, trainer_gpu_ids)),
             },
             log_path=log_dir / "trainer.log",
@@ -338,6 +424,8 @@ def rl_local(config: RLConfig):
 
         # Trainer and orchestrator completion is the successful stop condition.
         processes.wait("trainer", "orchestrator")
+        if close_auxiliary is not None:
+            close_auxiliary()
         logger.success("Training finished!")
 
 

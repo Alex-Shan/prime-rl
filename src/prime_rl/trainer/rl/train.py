@@ -5,6 +5,7 @@ from functools import partial
 import time
 import asyncio
 from datetime import timedelta
+import os
 
 # Import environment before any other imports
 # ruff: noqa: I001
@@ -270,6 +271,11 @@ def train(config: TrainerConfig):
         maybe_record_function = record_function
     start_step = progress.step
     max_peak_memory = 0.0
+    auxiliary_trainer = None
+    if os.environ.get("PRL_AUX_ROLLOUT_URL"):
+        from prime_rl.trainer.rl.aux_rollout import AuxiliaryTrainer
+
+        auxiliary_trainer = AuxiliaryTrainer(model, optimizer)
     controller = Controller(requires_step=False)
     control_server = ControlServer(controller, config.control if world.is_master else None)
     control_server.start()
@@ -303,9 +309,14 @@ def train(config: TrainerConfig):
 
         # Wait for the batch to be available
         logger.debug("Waiting for training batch to arrive")
-        wait_for_batch_start_time = time.perf_counter()
-        dataloader.wait_for_batch()
-        wait_for_batch_time = time.perf_counter() - wait_for_batch_start_time
+        auxiliary_metrics = auxiliary_trainer.offer(progress.step) if auxiliary_trainer is not None else {}
+        try:
+            wait_for_batch_start_time = time.perf_counter()
+            dataloader.wait_for_batch()
+            wait_for_batch_time = time.perf_counter() - wait_for_batch_start_time
+        finally:
+            if auxiliary_trainer is not None:
+                auxiliary_metrics.update(auxiliary_trainer.reclaim(progress.step))
         logger.debug(f"Waited for batch for {format_time(wait_for_batch_time)}")
 
         # Load the training batch
@@ -793,6 +804,7 @@ def train(config: TrainerConfig):
             "time/broadcast_weights": broadcast_weights_time,
             "time/save_ckpt": save_ckpt_time,
             "time/forward_backward": forward_backward_time,
+            **auxiliary_metrics,
             "step": progress.step,
         }
         asyncio.run(monitors.log(time_metrics, step=progress.step))
@@ -827,6 +839,8 @@ def train(config: TrainerConfig):
         if not paused:
             ckpt_manager.maybe_clean()
 
+    if auxiliary_trainer is not None:
+        auxiliary_trainer.close()
     if gradient_manager is not None:
         gradient_manager.close()
     micro_batch_workers.close()

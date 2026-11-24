@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import traceback
 import uuid
@@ -184,6 +185,7 @@ class Dispatcher:
         self.groups: dict[uuid.UUID, GroupState] = {}
         # Policy versions repeat after a resume, with weights that can differ from the
         # previous attempt's, and engines or a KV offload pool may outlive that attempt.
+        self.auxiliary_rollout_url = os.environ.get("PRL_AUX_ROLLOUT_URL")
         self.cache_salt_prefix = uuid.uuid4().hex[:8]
 
         # Bounded so the dispatcher backpressures on a slow sink (unbounded
@@ -510,6 +512,8 @@ class Dispatcher:
             clients, model_name, live_sourced = self._train_generation_for(group.env_name)
 
         client = clients.eval_client if group.kind == "eval" else clients.train_client
+        if self.auxiliary_rollout_url and group.kind == "train" and live_sourced:
+            client = client.model_copy(update={"base_url": self.auxiliary_rollout_url + "/v1"})
 
         env_collection = self.train_envs if group.kind == "train" else self.eval_envs
         if env_collection is None:

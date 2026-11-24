@@ -105,7 +105,17 @@ class SharedModelConfig(BaseConfig):
     """VLM configuration. Set this to enable vision-language model support."""
 
 
+class AuxiliaryRolloutConfig(BaseConfig):
+    trainer_residency: Literal["gpu", "cpu"] = "gpu"
+    gpu_memory_utilization: float = Field(0.55, gt=0, lt=1)
+    max_inflight: int = Field(64, ge=1)
+    fraction: float = Field(1 / 3, gt=0, le=1)
+
+
 class SingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
+    aux_rollout: AuxiliaryRolloutConfig | None = None
+    """Run an auxiliary vLLM replica on the trainer GPU between training batches."""
+
     @model_validator(mode="after")
     def validate_gpu_count(self):
         total = self.num_train_gpus + self.num_infer_gpus
@@ -253,6 +263,21 @@ class RLConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_deployment(self):
+        if self.deployment.type == "single_node" and self.deployment.aux_rollout is not None:
+            if self.slurm is not None or (self.deployment.num_train_gpus, self.deployment.num_infer_gpus) != (1, 1):
+                raise ValueError("Auxiliary rollout requires local deployment with one trainer and one inference GPU")
+            if self.inference is None or self.inference.deployment.type != "single_node":
+                raise ValueError("Auxiliary rollout requires a local vLLM deployment")
+            vllm = self.inference.vllm
+            if vllm.tensor_parallel_size != 1 or vllm.data_parallel_size != 1 or vllm.api_server_count > 1:
+                raise ValueError("Auxiliary rollout requires TP=DP=1 and one vLLM API server")
+            model = self.trainer.model
+            if model.lora is not None or model.vlm is not None or model.cp != 1 or self.trainer.data.fake:
+                raise ValueError("Auxiliary rollout requires full-parameter, text-only RL and CP=1")
+            if model.offload != "none" or self.trainer.optim.type != "adamw":
+                raise ValueError("Auxiliary rollout expects the native GPU AdamW training path")
+            if self.weight_broadcast is not None and self.weight_broadcast.type != "nccl":
+                raise ValueError("Auxiliary rollout expects NCCL broadcasting to dedicated inference")
         if self.deployment.type == "multi_node":
             if self.slurm is None:
                 raise ValueError("Must use SLURM for multi-node deployment.")
